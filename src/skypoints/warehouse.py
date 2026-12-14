@@ -8,6 +8,7 @@ from importlib import resources
 import duckdb
 
 from skypoints.models import Finding, LandingRecord
+from skypoints.redemptions import RedemptionTxn
 from skypoints.reference import COUNTRIES
 from skypoints.staging import StagedMember
 
@@ -58,6 +59,26 @@ LATEST_WINS_ORDER = """
     source_file DESC,
     source_row_number DESC
 """
+
+
+REDEMPTION_COLUMNS = [
+    "txn_id",
+    "member_id",
+    "feed_date",
+    "txn_date",
+    "partner",
+    "miles_redeemed",
+    "status",
+    "source_file",
+]
+
+
+@dataclass(frozen=True)
+class RedemptionStats:
+    staged_rows: int
+    transactions: int
+    applied: int
+    stale_ignored: int
 
 
 @dataclass(frozen=True)
@@ -302,3 +323,64 @@ class Warehouse:
             moved=moved,
             stale_ignored=members - applied,
         )
+
+    def load_redemption_landing(
+        self, docs: list[tuple[int, object]], source_file: str, file_date, batch_id: str
+    ):
+        rows = [[json.dumps(d), source_file, n, file_date, batch_id] for n, d in docs]
+        self._insert(
+            "landing.redemption_raw",
+            ["payload", "source_file", "source_row_number", "file_date", "batch_id"],
+            rows,
+        )
+
+    def load_redemption_staging(self, txns: list[RedemptionTxn], batch_id: str):
+        self.con.execute("DELETE FROM staging.redemption_txn WHERE batch_id = ?", [batch_id])
+        rows = [[getattr(t, c) for c in REDEMPTION_COLUMNS] + [batch_id] for t in txns]
+        self._insert("staging.redemption_txn", [*REDEMPTION_COLUMNS, "batch_id"], rows)
+
+    def apply_redemptions(self, batch_id: str) -> RedemptionStats:
+        """upsert by txn_id. newer feed wins, older feed can't regress status"""
+        con = self.con
+        con.execute(
+            "CREATE OR REPLACE TEMP TABLE r_incoming AS "
+            "SELECT * EXCLUDE (staged_at), 1 AS is_incoming "
+            "FROM staging.redemption_txn WHERE batch_id = ?",
+            [batch_id],
+        )
+        con.execute("""
+            CREATE OR REPLACE TEMP TABLE r_resolved AS
+            WITH candidates AS (
+                SELECT * FROM r_incoming
+                UNION ALL BY NAME
+                SELECT * EXCLUDE (updated_at), 0 AS is_incoming
+                FROM core.redemption_current
+                WHERE txn_id IN (SELECT txn_id FROM r_incoming)
+            )
+            SELECT * FROM candidates
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY txn_id
+                ORDER BY feed_date DESC, (status = 'PENDING') ASC, is_incoming DESC,
+                         source_file DESC
+            ) = 1
+        """)
+        staged = self.scalar("SELECT COUNT(*) FROM r_incoming")
+        transactions = self.scalar("SELECT COUNT(*) FROM r_resolved")
+        applied = self.scalar("SELECT COUNT(*) FROM r_resolved WHERE is_incoming = 1")
+
+        con.begin()
+        try:
+            con.execute(
+                "DELETE FROM core.redemption_current WHERE txn_id IN "
+                "(SELECT txn_id FROM r_resolved WHERE is_incoming = 1)"
+            )
+            con.execute(
+                "INSERT INTO core.redemption_current BY NAME "
+                "SELECT * EXCLUDE (is_incoming), current_timestamp AS updated_at "
+                "FROM r_resolved WHERE is_incoming = 1"
+            )
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        return RedemptionStats(staged, transactions, applied, transactions - applied)
